@@ -11,7 +11,7 @@ int DecodeModel::mtp_batch(const std::vector<int> & tokens, const float * h_rows
     auto embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
     if (first_prompt_token >= 0)
         tqllm::flashnext::replace_image_embedding_rows(embedding, img_rows, img_emb, size_t(h), first_prompt_token);
-    Device<float> de(embedding.size()), en(embedding.size()), hn(size_t(n) * width), cat(size_t(n) * c.hc * 2 * h); de.put(embedding);
+    Device<float> de(embedding.size()), en(embedding.size()), hn(size_t(n) * width), cat(size_t(n) * c.hc * 2 * h); de.put_async(embedding);
     tqllm_cuda::hc_norm(de.p, cp.dense_device(nx + "enorm.weight"), en.p, h, 1, n, float(cp.epsilon), nullptr);
     tqllm_cuda::hc_norm(h_rows, cp.dense_device(nx + "hnorm.weight"), hn.p, h, c.hc, n, float(cp.epsilon), nullptr);
     for (int sidx = 0; sidx < c.hc; ++sidx)

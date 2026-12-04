@@ -362,14 +362,14 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
         std::vector<uint64_t> rows(tokens.begin(), tokens.end());
         prep.embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
     }
-    Device<float> de(prep.embedding.size()); de.put(prep.embedding);
+    Device<float> de(prep.embedding.size()); de.put_async(prep.embedding);
     std::future<void> emb_copy;  // joined before prep goes out of scope
     if (keep_embeddings) emb_copy = std::async(std::launch::async, [dst = prompt_emb.p.get() + size_t(position) * h, &prep] {
         std::memcpy(dst, prep.embedding.data(), prep.embedding.size() * sizeof(float)); });
     auto residual = std::make_unique<Device<float>>(size_t(width) * n);
     tqllm_cuda::hc_init(de.p, residual->p, h, c.hc, n, nullptr);
     if (dumping) { dump.begin(width, c.layers); dump.take(0, residual->p + size_t(n - 1) * width); }
-    Device<float> dp(prep.ple.size()); dp.put(prep.ple);
+    Device<float> dp(prep.ple.size()); dp.put_async(prep.ple);
     if (kPrefillLog && n >= 256) std::fprintf(stderr, "tqllm: prefill chunk host prep (embedding + PLE) %.0f ms\n",
                                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count());
     // prefill: hand back each layer's scratch; the residual moves through two persistent buffers (speculative steps keep

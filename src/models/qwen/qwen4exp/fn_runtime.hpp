@@ -290,6 +290,24 @@ template<class T> struct Device {
         require(v.size() == count, "device upload size differs");
         ck(cudaMemcpy(p, v.data(), count * sizeof(T), cudaMemcpyHostToDevice));
     }
+    // put() without the host wait: the rows go through a pinned ring buffer and a copy queued on the calling thread's stream
+    // (a pageable cudaMemcpy first waits for the stream to drain: the MTP catch-up's embedding rows held the host until the
+    // accept replay had finished, and the GPU then idled while the host queued the catch-up). put() inside a capture and
+    // above 1 MiB (prefill chunks).
+    void put_async(const std::vector<T> & v) {
+        require(v.size() == count, "device upload size differs");
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (count * sizeof(T) > (size_t(1) << 20) || cudaStreamIsCapturing(cudaStreamPerThread, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { put(v); return; }
+        struct Slot { void * p = nullptr; size_t cap = 0; cudaEvent_t done = nullptr; };
+        thread_local Slot ring[8]; thread_local unsigned next = 0;
+        Slot & sl = ring[next++ % 8]; const size_t bytes = count * sizeof(T);
+        if (!sl.done) ck(cudaEventCreateWithFlags(&sl.done, cudaEventDisableTiming));
+        ck(cudaEventSynchronize(sl.done));  // the copy that last read this slot has finished
+        if (sl.cap < bytes) { if (sl.p) ck(cudaFreeHost(sl.p)); ck(cudaMallocHost(&sl.p, bytes)); sl.cap = bytes; }
+        std::memcpy(sl.p, v.data(), bytes);
+        ck(cudaMemcpyAsync(p, sl.p, bytes, cudaMemcpyHostToDevice, cudaStreamPerThread));
+        ck(cudaEventRecord(sl.done, cudaStreamPerThread));
+    }
     std::vector<T> get() const {
         std::vector<T> values(count); ck(cudaMemcpy(values.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost)); return values;
     }
