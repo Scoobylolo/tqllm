@@ -663,13 +663,24 @@ void accept_impl(DecodeModel & self, int m, bool force_replay, bool append_qsa) 
         auto copy_row = [&](float * dst, const float * src, size_t count) {
             rows.push_back({reinterpret_cast<const char *>(src), reinterpret_cast<char *>(dst), count * sizeof(float)});
         };
+        // the GDN layers' replays (independent of each other) in one launch when the shape allows (fn_gdn_layers: per layer the
+        // same recurrence as fn_gdn); else one fn_gdn per layer
+        tqllm_cuda::GdnLayers replays; int rkh = 0, rvh = 0, rdim = 0; bool together = true;
+        for (int layer = 0; layer < c.layers && together; ++layer) {
+            const auto & r = rec[layer];
+            if (!r.state || !r.conv_saved) continue;
+            if (replays.count == tqllm_cuda::GdnLayers::kMax || (replays.count && (r.kh != rkh || r.vh != rvh || r.dim != rdim))) { together = false; break; }
+            rkh = r.kh; rvh = r.vh; rdim = r.dim;
+            replays.it[replays.count++] = {r.conv_saved->p, r.a_saved->p, r.b_saved->p, r.neg_a, r.bias, r.state2->p, r.state->p, r.replay_out->p, r.eps};
+        }
+        together = together && replays.count > 0 && tqllm_cuda::fn_gdn_layers(replays, rkh, rvh, rdim, m, cudaStreamPerThread);
         for (int layer = 0; layer < c.layers; ++layer) {
             auto & r = rec[layer];
             if (r.state && r.conv_saved) {
                 const size_t ch = size_t(r.channels), taps1 = r.history->count / ch;  // (the saved buffers may be sized for a wider step)
                 // rerun the same recurrence for m tokens from the pre-block state (bit-identical to a per-token state)
-                tqllm_cuda::fn_gdn(r.conv_saved->p, r.a_saved->p, r.b_saved->p, r.neg_a, r.bias, r.state2->p, r.state->p,
-                                   r.replay_out->p, r.kh, r.vh, r.dim, m, r.eps, cudaStreamPerThread);
+                if (!together) tqllm_cuda::fn_gdn(r.conv_saved->p, r.a_saved->p, r.b_saved->p, r.neg_a, r.bias, r.state2->p, r.state->p,
+                                                  r.replay_out->p, r.kh, r.vh, r.dim, m, r.eps, cudaStreamPerThread);
                 for (size_t j = 0; j < taps1; ++j) {  // history = last taps-1 rows of (old history ++ block inputs[0..m))
                     const size_t row = size_t(m) + j;
                     const float * src = row < taps1 ? r.old_history->p + row * ch : r.qkv_saved->p + (row - taps1) * ch;

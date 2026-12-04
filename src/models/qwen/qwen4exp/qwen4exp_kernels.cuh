@@ -109,6 +109,11 @@ void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, co
 // (nothing launched) for other shapes. vpw: value columns per warp (2 / 4 / 8, as fn_gdn picks it)
 bool fn_gdn_fused(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * dt_bias, const float * state,
                   float * next_state, float * out, int kheads, int vheads, int dim, int tokens, float epsilon, int vpw, cudaStream_t);
+// The same recurrence over `tokens` rows for several GDN layers in one launch (the speculative accept's replay of every
+// layer); per layer the outputs and state fn_gdn gives. false (nothing launched) for shapes it does not take.
+struct GdnLayer { const float * qkv, * alpha, * beta, * neg_a, * bias, * state; float * next, * out; float eps; };
+struct GdnLayers { static constexpr int kMax = 48; int count = 0; GdnLayer it[kMax]; };
+bool fn_gdn_layers(const GdnLayers & layers, int kheads, int vheads, int dim, int tokens, cudaStream_t);
 // Same as fn_gdn, also writing the state after every token to states[t][vheads][value][key] (speculative rollback).
 // Prefills of at least n tokens use the chunked gated-delta kernel (0: never; default 64). Tests.
 void fn_gdn_set_chunk_min(int n);
