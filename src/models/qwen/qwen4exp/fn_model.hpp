@@ -428,6 +428,10 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     void prepare_next(std::vector<int> tokens);
     HostPrep take_prep(const std::vector<int> & tokens);  // prep_next_ when it was made for these tokens, else made now
     std::future<HostPrep> prep_next_;
+    // the per-layer embedding rows of `tokens` (the next verify block's start, after the history) read into the page cache
+    // on a worker thread while the GPU runs the MTP catch-up / drafts: the block's host prep then gathers resident rows
+    // (cold rows of the 14 GB table cost ~0.1-0.3 ms of the step start, with the GPU idle)
+    void warm_rows(const std::vector<int> & tokens);
     bool keep_embeddings = false;      // a multi-chunk prefill keeps the prompt's embeddings for the MTP catch-up
     // [prompt tokens][hidden] fp32 while keep_embeddings; left uninitialised so each chunk's rows are first touched by the
     // copy thread, not the launching thread (150 MB of page faults per 16K chunk held the GPU idle ~0.1 s per chunk)
@@ -502,7 +506,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     std::vector<std::vector<int>> mtp_drafts_multi(const std::vector<DecodeModel *> & ms, const std::vector<int> & d1, int count);
 
     // Drafts d2..dD from d1: each chain step sees the previous drafts' MTP KV; all chain entries are dropped at the end.
-    std::vector<int> mtp_drafts(int d1, int count);
+    std::vector<int> mtp_drafts(int d1, int count, int y = -1);  // y >= 0: warm_rows of y + the drafts as they come
 
     // Router logits [n][experts + 1] (last = shared-expert gate). BF16 router weights: per-token GEMVs on the raw weights.
     void router(const std::string & prefix, const float * x, float * logits, int n);

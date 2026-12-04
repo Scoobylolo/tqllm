@@ -205,7 +205,7 @@ std::vector<std::vector<int>> DecodeModel::mtp_drafts_multi(const std::vector<De
     return d;
 }
 
-std::vector<int> DecodeModel::mtp_drafts(int d1, int count) {
+std::vector<int> DecodeModel::mtp_drafts(int d1, int count, int y) {
     if (count <= 0) return {};  // drafts=0: plain decode (the length fix-up below assumes at least one draft)
     std::vector<int> d{d1};
     Device<float> hcopy{size_t(width)};
@@ -215,6 +215,7 @@ std::vector<int> DecodeModel::mtp_drafts(int d1, int count) {
     for (int i = 1; i < count && tqllm::flashnext::keep_drafting(tau, draft_conf); ++i) {
         ck(cudaMemcpyAsync(hcopy.p, mtp_h->p, size_t(width) * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
         d.push_back(mtp_batch({d.back()}, hcopy.p));
+        if (y >= 0 && i + 1 < count) { std::vector<int> b{y}; b.insert(b.end(), d.begin(), d.end()); warm_rows(b); }
     }
     mtp_att.len -= int(d.size()) - 1;
     return d;

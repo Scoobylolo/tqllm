@@ -277,7 +277,10 @@ bool FlashNextEngine::spec_advance() try {
                     auto cdr = tqllm::flashnext::copy_draft(S().ctx_, hist, 3, want);
                     if (!cdr.empty() && cdr[0] == dr[0] && cdr.size() > dr.size()) dr.assign(cdr.begin(), cdr.end());
                 }
-            } else if (f_.mtp_cache && drafts > 0) dr = S().model_->mtp_drafts(S().d1_, drafts);
+            } else if (f_.mtp_cache && drafts > 0) {
+                S().model_->warm_rows({y, S().d1_});  // the next block's per-layer embedding rows read ahead (page cache only)
+                dr = S().model_->mtp_drafts(S().d1_, drafts, y);
+            }
         }
         ph.mark("drafted");
         if (run.head_only) from_head(run, dr);
@@ -305,6 +308,7 @@ bool FlashNextEngine::spec_advance() try {
         // no decode-time bank growth: growing every bank at the first decode step rebuilt all 48 banks and cut the hit rate
         // (3090 one card, 32K after short chats: 80 -> 88 % hit, 50.1 -> 80.9 tok/s without; 2x4090 split 8K: 26-36 -> 101)
         const bool dfl_only = dfl_on && !f_.mtp_cache;
+        if (head && !(int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back()))) S().model_->warm_rows({S().out_.back()});
         if (head && f_.mtp_cache && !dfl_only && mtp_after_step(drafts, bool(f_.drafter))) S().d1_ = S().model_->mtp_batch(std::vector<int>(v.begin(), v.begin() + m), S().model_->res_keep->p);
         ph.mark("catchup");
     }

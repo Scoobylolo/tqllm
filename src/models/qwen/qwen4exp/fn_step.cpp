@@ -1,9 +1,14 @@
 // Flash-Next model step: host prep of a chunk, the per-layer pass over a chunk or a batched step, speculative accept.
 #include "fn_model.hpp"
 #include "debug.hpp"
+#include "fn_phases.hpp"
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
 
 DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens, const std::vector<int> * parents) {
     HostPrep p; p.tokens = tokens; p.hist0 = history.size();
@@ -45,6 +50,25 @@ DecodeModel::HostPrep DecodeModel::take_prep(const std::vector<int> & tokens) {
                  p.tokens.size(), tokens.size(), position);
     history.rollback(p.hist0);
     return prepare_host(tokens);
+}
+
+namespace {
+// one worker: the newest job replaces a queued one (a stale block's rows are not worth reading)
+class RowWarmer {
+    std::mutex m_; std::condition_variable cv_; std::function<void()> job_; bool have_ = false;
+public:
+    RowWarmer() { std::thread([this] { for (;;) { std::function<void()> j; { std::unique_lock<std::mutex> l(m_); cv_.wait(l, [&] { return have_; }); j = std::move(job_); have_ = false; }
+                                                  try { j(); } catch (...) {} } }).detach(); }
+    void post(std::function<void()> j) { { std::lock_guard<std::mutex> l(m_); job_ = std::move(j); have_ = true; } cv_.notify_one(); }
+};
+}  // namespace
+void DecodeModel::warm_rows(const std::vector<int> & tokens) {
+    if (tokens.empty() || !cp.run.owns_ple(c)) return;
+    const size_t h0 = history.size();
+    const auto ids = history.append_batch(tokens); history.rollback(h0);
+    static RowWarmer warmer;
+    const auto * f = &cp.file("per_layer_token_embd.weight");
+    warmer.post([f, rows = std::vector<uint64_t>(ids.begin(), ids.end())] { (void) f->gather_rows("per_layer_token_embd.weight", rows); });
 }
 
 namespace {
@@ -370,6 +394,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
     tqllm_cuda::hc_init(de.p, residual->p, h, c.hc, n, nullptr);
     if (dumping) { dump.begin(width, c.layers); dump.take(0, residual->p + size_t(n - 1) * width); }
     Device<float> dp(prep.ple.size()); dp.put_async(prep.ple);
+    if (spec) tqllm::flashnext::Phases::get().mark("prep");  // TQLLM_DEBUG=phases: the host prep (embedding + PLE rows) of a verify step
     if (kPrefillLog && n >= 256) std::fprintf(stderr, "tqllm: prefill chunk host prep (embedding + PLE) %.0f ms\n",
                                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count());
     // prefill: hand back each layer's scratch; the residual moves through two persistent buffers (speculative steps keep
