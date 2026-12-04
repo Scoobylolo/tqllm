@@ -1228,6 +1228,16 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         out == qkv || out == alpha || out == beta || out == neg_a || out == bias || out == state)
         throw std::invalid_argument("Flash-Next GDN: invalid shape, pointer, epsilon or buffer alias");
     {
+        // value columns per warp of the per-token kernel (same per-column order: bit-identical): 4 on discrete cards, 2 on
+        // sm_70; unified-memory GPUs (GB10) stall on load latency with 192 blocks, so 2 (<= 4 tokens) / 4: GB10 4 tokens
+        // 79.5 -> 61.7 us, 8 tokens 117.8 -> 90.7
+        static const bool unified = [] { int dev = 0, on = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&on, cudaDevAttrIntegrated, dev) == cudaSuccess && on; }();
+        static const bool sm70 = [] { int dev = 0, ma = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma == 7; }();
+        const int vpw = g_gdn_vpw ? g_gdn_vpw : (!unified && sm70) ? 2 : !unified ? 4 : n <= 4 ? 2 : 4;
+        // the per-token path at dim 128: the prep and the recurrence in one launch (qwen4exp_fused.cu, the same bits)
+        const int cmin = g_gdn_chunk_min < 0 ? 64 : g_gdn_chunk_min;  // (the paths below: key-head kernel, chunked kernel)
+        const bool per_token = !(g_gdn_kh > 0 && n >= 64 && dim == 128 && (vh == 2 * kh || vh == 3 * kh)) && !(cmin > 0 && n >= cmin && dim <= 128 && dim % 32 == 0);
+        if (per_token && fn_gdn_fused(qkv, alpha, beta, neg_a, bias, state, next, out, kh, vh, dim, n, eps, vpw, s)) return;
         float *& work = g_gdn_ws.work; size_t & cap = g_gdn_ws.cap;
         const size_t need = size_t(n) * 2 * kh * dim + size_t(n) * vh * 2;
         if (need > cap && !gdn_ws_grow(work, cap, need, s)) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
@@ -1279,11 +1289,6 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
             fn_gdn_chunk_k<C, VS><<<dim3(vh, dim / VS), 256, smem, s>>>(qkv, qk, gates, gram, state, next, out, kh, vh, dim, n);
             return;
         }
-        // value columns per warp (same per-column order: bit-identical): 8 on discrete cards; unified-memory GPUs (GB10)
-        // stall on load latency with 192 blocks, so 2 (<= 4 tokens) / 4: GB10 4 tokens 79.5 -> 61.7 us, 8 tokens 117.8 -> 90.7
-        static const bool unified = [] { int dev = 0, on = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&on, cudaDevAttrIntegrated, dev) == cudaSuccess && on; }();
-        static const bool sm70 = [] { int dev = 0, ma = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma == 7; }();
-        const int vpw = g_gdn_vpw ? g_gdn_vpw : (!unified && sm70) ? 2 : !unified ? 4 : n <= 4 ? 2 : 4;
         auto go = [&](auto pc) {  // P = dim / 32 at compile time for dim 128 (as fn_gdn_multi)
             constexpr int P = decltype(pc)::value;
             if (vpw == 2) fn_gdn_main_k<2, P><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n);

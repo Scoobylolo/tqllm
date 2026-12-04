@@ -105,6 +105,10 @@ struct GdnSeqs {
 };
 void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * dt_bias,
                   const GdnSeqs & seqs, float * out, int kheads, int vheads, int dim, float epsilon, cudaStream_t);
+// qwen4exp_fused.cu. fn_gdn's per-token path (dim 128) in one launch instead of two: the same outputs and state; false
+// (nothing launched) for other shapes. vpw: value columns per warp (2 / 4 / 8, as fn_gdn picks it)
+bool fn_gdn_fused(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * dt_bias, const float * state,
+                  float * next_state, float * out, int kheads, int vheads, int dim, int tokens, float epsilon, int vpw, cudaStream_t);
 // Same as fn_gdn, also writing the state after every token to states[t][vheads][value][key] (speculative rollback).
 // Prefills of at least n tokens use the chunked gated-delta kernel (0: never; default 64). Tests.
 void fn_gdn_set_chunk_min(int n);
