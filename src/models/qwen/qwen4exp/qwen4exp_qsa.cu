@@ -784,6 +784,7 @@ void QsaRawKeyCache::append_norm_dpos(const float * keys, int tokens, const floa
 void QsaRawKeyCache::reserve_ring(int cells, cudaStream_t stream) {
     cells = std::min(cells, max_cells_);
     if (cells <= ring_) return;
+    sync_mirror(stream);  // the new ring keeps only the newest cells
     float * next = nullptr; ck(cudaMalloc(&next, size_t(cells) * dim_ * sizeof(float)));
     const int keep = std::min({size_, ring_, size_ % ratio_ + kRollback + ratio_});
     for (int c = size_ - keep; c < size_;) {  // contiguous runs in both rings
@@ -812,13 +813,13 @@ void QsaRawKeyCache::append(const float * keys, int tokens, cudaStream_t stream)
         throw std::invalid_argument("QSA raw-key cache: invalid append");
     reserve_ring(tokens + size_ % ratio_ + 2 * ratio_ + kRollback, stream);
     const int end = size_ + tokens;
+    if (host_raw_ && end - mirrored_ >= kMirrorBatch) mirror_upto(end, keys, size_, stream);  // (before the new cells overwrite the ring)
     for (int c = size_; c < end;) {  // into the ring, wrapping
         const int run = std::min(end - c, ring_ - c % ring_);
         ck(cudaMemcpyAsync(raw_ + int64_t(c % ring_) * dim_, keys + int64_t(c - size_) * dim_, size_t(run) * dim_ * sizeof(float),
                            cudaMemcpyDeviceToDevice, stream));
         c += run;
     }
-    if (host_raw_) ck(cudaMemcpyAsync(host_raw_ + int64_t(size_) * dim_, keys, size_t(tokens) * dim_ * sizeof(float), cudaMemcpyDeviceToHost, stream));
     const int first = size_ / ratio_;
     const int count = end / ratio_ - first;
     if (count > 0) {
@@ -840,7 +841,7 @@ void QsaRawKeyCache::append_deferred(const float * keys, int tokens, std::vector
         runs.push_back({keys + int64_t(c - size_) * dim_, raw_ + int64_t(c % ring_) * dim_}); bytes.push_back(size_t(run) * dim_ * sizeof(float));
         c += run;
     }
-    if (host_raw_) ck(cudaMemcpyAsync(host_raw_ + int64_t(size_) * dim_, keys, size_t(tokens) * dim_ * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    if (host_raw_ && end - mirrored_ >= kMirrorBatch) mirror_upto(end, keys, size_, stream);  // (queued before the deferred ring copies)
     const int first = size_ / ratio_, count = end / ratio_ - first;
     if (count > 0) {
         reserve_pooled(end / ratio_ - normalized_blocks_, stream);
@@ -895,10 +896,22 @@ void QsaIndexer::append_multi(const std::vector<QsaIndexer *> & indexers, const 
     QsaRawKeyCache::append_multi(caches, raw_keys, off, tokens, key_norm, a.rotary_, a.theta_, a.epsilon_, stream);
 }
 
+void QsaRawKeyCache::mirror_upto(int upto, const float * keys, int from, cudaStream_t stream) const {
+    const size_t row = size_t(dim_) * sizeof(float);
+    for (int c = mirrored_; c < std::min(upto, from);) {  // contiguous runs of the ring
+        const int run = std::min(std::min(upto, from) - c, ring_ - c % ring_);
+        ck(cudaMemcpyAsync(host_raw_ + int64_t(c) * dim_, raw_ + int64_t(c % ring_) * dim_, size_t(run) * row, cudaMemcpyDeviceToHost, stream));
+        c += run;
+    }
+    const int c0 = std::max(mirrored_, from);
+    if (c0 < upto) ck(cudaMemcpyAsync(host_raw_ + int64_t(c0) * dim_, keys + int64_t(c0 - from) * dim_, size_t(upto - c0) * row, cudaMemcpyDeviceToHost, stream));
+    mirrored_ = std::max(mirrored_, upto);
+}
 void QsaRawKeyCache::export_cells(int cells, float * raw, float * pooled, float * normalized, cudaStream_t stream) const {
     if (cells < 0 || cells > size_ || !raw) throw std::invalid_argument("QSA raw-key cache: invalid export");
     const size_t row = size_t(dim_) * sizeof(float);
-    if (host_raw_) {  // every appended cell is mirrored: copy behind the mirror's own queued copies on this stream
+    if (host_raw_) {  // the mirror brought up to date, then copied behind its queued copies on this stream
+        sync_mirror(stream);
         ck(cudaMemcpyAsync(raw, host_raw_, size_t(cells) * row, cudaMemcpyHostToHost, stream));
     } else {  // the ring holds every cell (ring_ == max_cells_, no wrap)
         ck(cudaMemcpyAsync(raw, raw_, size_t(cells) * row, cudaMemcpyDeviceToHost, stream));
@@ -914,7 +927,7 @@ void QsaRawKeyCache::import_cells(int cells, int normalized_blocks, const float 
     if (size_ != 0 || cells < 0 || cells > max_cells_ || !raw || normalized_blocks < 0 || normalized_blocks > blocks)
         throw std::invalid_argument("QSA raw-key cache: invalid import");
     const size_t row = size_t(dim_) * sizeof(float);
-    if (host_raw_) ck(cudaMemcpyAsync(host_raw_, raw, size_t(cells) * row, cudaMemcpyDefault, stream));
+    if (host_raw_) { ck(cudaMemcpyAsync(host_raw_, raw, size_t(cells) * row, cudaMemcpyDefault, stream)); mirrored_ = cells; }
     for (int c = std::max(0, cells - ring_); c < cells;) {  // the ring keeps the last ring_ cells, as after the appends
         const int run = std::min(cells - c, ring_ - c % ring_);
         ck(cudaMemcpyAsync(raw_ + int64_t(c % ring_) * dim_, raw + int64_t(c) * dim_, size_t(run) * row, cudaMemcpyDefault, stream));
@@ -930,6 +943,7 @@ void QsaRawKeyCache::import_from(const QsaRawKeyCache & o, int cells, cudaStream
     if (o.ratio_ != ratio_ || o.dim_ != dim_ || cells < 0 || cells > o.size_ || (!o.host_raw_ && o.ring_ < o.max_cells_))
         throw std::invalid_argument("QSA raw-key cache: invalid import from another cache");
     const int nb = std::min(o.normalized_blocks_, cells / ratio_);
+    o.sync_mirror(stream);
     import_cells(cells, nb, o.host_raw_ ? o.host_raw_ : o.raw_, nullptr, o.normalized_, stream);
     for (int b = nb; b < cells / ratio_; ++b)  // the other's pending pooled blocks, from its ring
         ck(cudaMemcpyAsync(pooled_ + int64_t(b % pooled_ring_) * dim_, o.pooled_ + int64_t(b % o.pooled_ring_) * dim_, size_t(dim_) * sizeof(float),
@@ -938,6 +952,7 @@ void QsaRawKeyCache::import_from(const QsaRawKeyCache & o, int cells, cudaStream
 void QsaRawKeyCache::truncate(int cells) {
     if (cells < 0 || cells > size_) throw std::invalid_argument("QSA raw-key cache: invalid truncate");
     if (host_raw_ && size_ - cells > kRollback && cells % ratio_) {  // the ring no longer holds that block's first cells
+        sync_mirror(nullptr);
         ck(cudaDeviceSynchronize());  // the mirror's copies have landed
         for (int c = cells / ratio_ * ratio_; c < cells;) {
             const int run = std::min(cells - c, ring_ - c % ring_);
@@ -945,7 +960,7 @@ void QsaRawKeyCache::truncate(int cells) {
             c += run;
         }
     }
-    size_ = cells;
+    size_ = cells; mirrored_ = std::min(mirrored_, cells);
     normalized_blocks_ = std::min(normalized_blocks_, cells / ratio_);
 }
 

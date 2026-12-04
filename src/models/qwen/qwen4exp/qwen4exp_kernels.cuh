@@ -325,6 +325,12 @@ public:
     // without one its ring, which then holds every cell from 0; the other cache's queued copies must have landed
     void import_from(const QsaRawKeyCache & other, int cells, cudaStream_t stream);
     static constexpr int kRollback = 64;  // cells a truncate may go back (a verify block is <= 8)
+    // the host mirror is written in batches of at least kMirrorBatch cells (from the ring, which still holds them: it keeps
+    // at least an append's tokens + kRollback cells, and from the appended rows): a decode step's attention layers had one
+    // device-to-host copy each (a copy-engine round trip of ~10 us in the layer's graph). Readers of the mirror (export,
+    // import_from, a deep truncate) bring it up to date first.
+    static constexpr int kMirrorBatch = kRollback;
+    void sync_mirror(cudaStream_t stream) const { if (host_raw_ && mirrored_ < size_) mirror_upto(size_, nullptr, size_, stream); }
 
 private:
     void reserve_ring(int cells, cudaStream_t stream);
@@ -333,6 +339,9 @@ private:
     void append_deferred(const float * keys, int tokens, std::vector<std::pair<const float *, float *>> & runs, std::vector<size_t> & bytes,
                          QsaBlockJobs & pools, cudaStream_t stream);
     void normalize_deferred(QsaBlockJobs & norms);
+    // cells [mirrored_, upto) into the host mirror: below `from` from the ring, from `from` on from keys (row 0 = cell from)
+    void mirror_upto(int upto, const float * keys, int from, cudaStream_t stream) const;
+    mutable int mirrored_ = 0;  // host_raw_ holds cells [0, mirrored_)
     // pooled blocks are read only to normalize them once: a ring of the blocks not yet normalized (it grows to a prefill
     // chunk's blocks), not max_cells / ratio of them (3090 VRAM account 11-19: 58 MB at 32K, 203 MB at 128K)
     int max_cells_, ratio_, dim_, size_ = 0, ring_ = 0, pooled_ring_ = 0;
