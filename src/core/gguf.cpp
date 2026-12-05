@@ -342,6 +342,7 @@ GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
         t.type_header_offset = uint64_t(r.in.tellg());
         t.type = r.get<uint32_t>();
         if (dialect == GgufDialect::GsqRco && t.type == 42) t.type = GGML_GSQ_Q2_0;
+        if (fnt_c2 && t.type == 346) t.type = GGML_FNT8G512;  // LOCAL: files written with the pre-2.1 local id of FNT8/512 (same layout)
         if (t.type == GGML_TQV12 && !tqv12) throw std::runtime_error("GGUF TQV-12 tensor " + name + " without tqllm.tqv.codebook");
         if (t.type == GGML_TQT && !tqt_c2) throw std::runtime_error("GGUF TQT tensor " + name + " without tqllm.tqt.code");
         if (t.type == GGML_TQT2 && !tqt2_c1) throw std::runtime_error("GGUF TQT2 tensor " + name + " without tqllm.tqt2.code");
