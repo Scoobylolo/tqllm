@@ -399,6 +399,10 @@ int main() {
         run(6, 2048, 512, 1, true, false, 512);
         run(6, 512, 2048, 60, false, false, 512);
         run(7, 2048, 512, 40, true, false, 512);
+        run(8, 2048, 512, 1, true, false, 512);    // FNT8/512 one row
+        run(8, 2048, 512, 700, true, false, 512);  // many tokens per expert (layer-major prefill chunks)
+        run(8, 512, 2048, 700, false, false, 512);
+        run(7, 2048, 512, 700, true, false, 512);
         run(4, 64, 1536, 5, false, false, 512);  // 3 groups: one k-part
         run(8, 512, 2048, 60, false, false, 512);  // k = 8: > 32-token prefill chunks, split path
         run(8, 2048, 512, 40, true, false, 512);
