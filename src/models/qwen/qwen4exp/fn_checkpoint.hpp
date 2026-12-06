@@ -489,7 +489,9 @@ public:
     // FP16 x FP16 GEMM, rows x tokens over cols (weight transposed), into y (FP16 or FP32, leading dimension ldy):
     // fp16 accumulate with an FP16 result (widened for an FP32 y) when fast_accumulate, else fp32 accumulate as before
     void gemm_hh(const __half * w, const __half * x, void * y, cudaDataType yt, int rows, int tokens, int cols, int ldy, const std::string & what) const {
-        if (tqllm::flashnext::fast_accumulate(run.exact, tokens)) {
+        // TQFN_FAST_ACC=1: fp16 accumulate for prefill-sized blocks with --exact on as well (GeForce Ampere: twice the fp32-acc rate)
+        static const bool fast_env = std::getenv("TQFN_FAST_ACC") && std::atoi(std::getenv("TQFN_FAST_ACC")) > 0;
+        if (tqllm::flashnext::fast_accumulate(run.exact && !fast_env, tokens)) {
             const __half one = __float2half(1.f), zero = __float2half(0.f);
             std::unique_ptr<Device<__half>> t; __half * yh = static_cast<__half *>(y);
             if (yt != CUDA_R_16F) { t = std::make_unique<Device<__half>>(size_t(ldy) * tokens); yh = t->p; }
