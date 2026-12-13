@@ -47,9 +47,11 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         const int drop = std::max(0, int(win.size()) + row - lastn);  // the window slides over the drafts too
         return std::find(win.begin() + drop, win.end(), tok) != win.end();
     };
-    // TQFN_LOOP_BREAK=M (0 = off): a verbatim cycle guard. When the output's last M tokens already occurred twice earlier
-    // in the output (this would be the third copy of an M-token block: a loop, not a quote or a rewrite), the tokens
-    // that continued those earlier copies are dropped from the candidates, so the sample leaves the cycle.
+    // TQFN_LOOP_BREAK=M (0 = off): a verbatim cycle guard. When the output ends in three back-to-back copies of a block of
+    // p >= M tokens (a loop: the text since 2p tokens ago repeats the p before it), the token that would start a fourth
+    // copy is dropped from the candidates, so the sample leaves the cycle. A number or a function written again later,
+    // with other text between the copies, is no tandem repeat and is never touched; nor is a run whose own period is
+    // under M (a long row of zeros, a ---- rule).
     static const int loop_break = [] { const char * e = std::getenv("TQFN_LOOP_BREAK"); return e ? std::max(0, std::atoi(e)) : 0; }();
     std::vector<int> lb_seq, lb_z, lb_banned;
     auto loop_banned = [&](int row) {  // fills lb_banned with the tokens that would extend a third copy
@@ -68,10 +70,12 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
             while (j + z[size_t(j)] < L && at(z[size_t(j)]) == at(j + z[size_t(j)])) ++z[size_t(j)];
             if (j + z[size_t(j)] > r) { l = j; r = j + z[size_t(j)]; }
         }
-        int copies = 0;
-        for (int k = 1; k < L; ++k)  // the copy ending at k-1 was continued by lb_seq[k]
-            if (z[size_t(L - k)] >= loop_break) { ++copies; lb_banned.push_back(lb_seq[size_t(k)]); }
-        if (copies < 2) lb_banned.clear();
+        for (int p = loop_break; 3 * p <= L; ++p) {  // period p: the last 2p tokens repeat the p before them
+            if (z[size_t(p)] < 2 * p) continue;
+            bool short_run = false;  // a run with a period under M (a long row of zeros, a ---- rule): not a loop
+            for (int q = 1; q < loop_break && !short_run; ++q) short_run = z[size_t(q)] >= 3 * p - q;
+            if (!short_run) lb_banned.push_back(lb_seq[size_t(L - p)]);
+        }
     };
     std::vector<std::vector<std::pair<float, int>>> fast_cands;
     const bool gpu_ok = checkpoint.head_filter_exp_device(rows, n, S().temp_, 1e-7f, 4096, fast_cands);
