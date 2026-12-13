@@ -75,7 +75,7 @@ class FlashNextEngine final : public tqllm::Engine {
         // presence penalty (OpenAI presence_penalty, sampling only): subtracted from the logit of every token in the
         // penalty window of the output (TQFN_PRESENCE_LASTN, default 64; 0 = the whole output, as vLLM / OpenAI);
         // pen_seen_ marks the tokens of out_[0, pen_upto_) for the whole-output window
-        float presence_ = 0.f; std::vector<uint8_t> pen_seen_; size_t pen_upto_ = 0;
+        float presence_ = 0.f; std::vector<uint8_t> pen_seen_; size_t pen_upto_ = 0; uint64_t loop_breaks_ = 0;  // TQFN_LOOP_BREAK interventions (this request)
         // --prompt-cache on: the model stays after its request; snap_ = a prompt position (kTail before the end of the
         // prompt in seq_) whose recurrent conv / state and PLE history rows were copied during the prefill, so a prompt
         // that starts with seq_[0, snap_] prefills only from snap_ (an agent's next turn: earlier turns + new message)

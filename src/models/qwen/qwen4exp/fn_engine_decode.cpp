@@ -47,6 +47,32 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         const int drop = std::max(0, int(win.size()) + row - lastn);  // the window slides over the drafts too
         return std::find(win.begin() + drop, win.end(), tok) != win.end();
     };
+    // TQFN_LOOP_BREAK=M (0 = off): a verbatim cycle guard. When the output's last M tokens already occurred twice earlier
+    // in the output (this would be the third copy of an M-token block: a loop, not a quote or a rewrite), the tokens
+    // that continued those earlier copies are dropped from the candidates, so the sample leaves the cycle.
+    static const int loop_break = [] { const char * e = std::getenv("TQFN_LOOP_BREAK"); return e ? std::max(0, std::atoi(e)) : 0; }();
+    std::vector<int> lb_seq, lb_z, lb_banned;
+    auto loop_banned = [&](int row) {  // fills lb_banned with the tokens that would extend a third copy
+        lb_banned.clear();
+        const auto & o = S().out_;
+        const size_t keep = 16384, from = o.size() > keep ? o.size() - keep : 0;
+        lb_seq.assign(o.begin() + long(from), o.end());
+        for (int j = 1; j <= row; ++j) lb_seq.push_back(block[j]);
+        const int L = int(lb_seq.size());
+        if (L < 3 * loop_break) return;
+        // Z-function of the reversed sequence: z[j] = how far the text ending at L-1-j matches the text ending at L-1
+        std::vector<int> & z = lb_z; z.assign(size_t(L), 0);
+        auto at = [&](int j) { return lb_seq[size_t(L - 1 - j)]; };
+        for (int j = 1, l = 0, r = 0; j < L; ++j) {
+            if (j < r) z[size_t(j)] = std::min(r - j, z[size_t(j - l)]);
+            while (j + z[size_t(j)] < L && at(z[size_t(j)]) == at(j + z[size_t(j)])) ++z[size_t(j)];
+            if (j + z[size_t(j)] > r) { l = j; r = j + z[size_t(j)]; }
+        }
+        int copies = 0;
+        for (int k = 1; k < L; ++k)  // the copy ending at k-1 was continued by lb_seq[k]
+            if (z[size_t(L - k)] >= loop_break) { ++copies; lb_banned.push_back(lb_seq[size_t(k)]); }
+        if (copies < 2) lb_banned.clear();
+    };
     std::vector<std::vector<std::pair<float, int>>> fast_cands;
     const bool gpu_ok = checkpoint.head_filter_exp_device(rows, n, S().temp_, 1e-7f, 4096, fast_cands);
     std::vector<float> lg;
@@ -62,6 +88,14 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
             for (size_t v = 0; v < V; ++v) { const float p = std::exp((l[v] - mx) / S().temp_); if (p > 1e-9f) cand.push_back({p, int(v)}); }
         }
         if (pen) for (auto & c : cand) if (penalized(block ? i : 0, c.second)) c.first = float(double(c.first) * pen_f);
+        if (loop_break > 0) {
+            loop_banned(block ? i : 0);
+            if (!lb_banned.empty()) {
+                std::vector<std::pair<float, int>> kept;
+                for (auto & c : cand) if (std::find(lb_banned.begin(), lb_banned.end(), c.second) == lb_banned.end()) kept.push_back(c);
+                if (!kept.empty()) { cand.swap(kept); ++S().loop_breaks_; }
+            }
+        }
         std::sort(cand.begin(), cand.end(), [](auto a, auto b) { return a.first > b.first; });
         if (S().top_k_ > 0 && int(cand.size()) > S().top_k_) cand.resize(size_t(S().top_k_));
         double total = 0; for (auto & c : cand) total += c.first;
@@ -336,6 +370,7 @@ bool FlashNextEngine::spec_advance() try {
     if (S().done_) ph.report(run.split ? run.split->rank() : 0);
     if (S().done_ && f_.cp->rt.profile_decode_req) { ck(cudaDeviceSynchronize()); ck(cudaProfilerStop()); f_.cp->rt.profile_decode_req = false; }
     if (S().done_) remember_copy(S());
+    if (S().done_ && S().loop_breaks_) std::fprintf(stderr, "tqllm: loop guard (TQFN_LOOP_BREAK): %llu tokens steered out of a repeated block\n", (unsigned long long) S().loop_breaks_);
     if (S().done_) { S().model_->set_spec(false); ck(cudaDeviceSynchronize());
                  S().decode_us_ = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - S().t_decode_).count()); }
     if (S().done_ && f_.cold_cache && tqllm::debug_on("mem")) {
