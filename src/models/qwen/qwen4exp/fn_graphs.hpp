@@ -65,8 +65,9 @@ public:
             if (cudaGraphExecUpdate(slot->exec, cg, &info) != cudaSuccess) { cudaGetLastError(); ck(cudaGraphExecDestroy(slot->exec)); slot->exec = nullptr; }
         }
         if (!slot->exec) {
-            cudaError_t ie = cudaGraphInstantiate(&slot->exec, cg, 0);
-            if (ie == cudaErrorMemoryAllocation) {  // the released owners' spares first, then once more
+            static int tries = 0;
+            cudaError_t ie = test_graph_oom() > 0 && ++tries == test_graph_oom() ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&slot->exec, cg, 0);
+            if (ie == cudaErrorMemoryAllocation && !(test_graph_oom() > 0 && tries == test_graph_oom())) {  // the released owners' spares first, then once more
                 cudaGetLastError(); slot->exec = nullptr; clear_spares();
                 ie = cudaGraphInstantiate(&slot->exec, cg, 0);
             }

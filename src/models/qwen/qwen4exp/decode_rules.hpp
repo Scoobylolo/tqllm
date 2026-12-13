@@ -307,6 +307,9 @@ inline bool layer_graphs(bool unified_memory, int cc_major) { return unified_mem
 // Static full-step graphs one decode model keeps (all position buckets below the current one are dropped first): a card
 // of <= 25 GB holds 16, 12 with under 1.5 GB free, larger cards no limit (0). The same rule as upstream 3.x
 // (decode_graph_cache_cap); a 3090 decode uses rows 1-8 x two recurrent buffers of one bucket, so 16 keeps the steady state.
+// TQFN_TEST_GRAPH_OOM=K (tests only): from the K-th instantiation on, full-step graphs report out of memory, and the K-th
+// per-layer decode graph instantiation does once (the fallbacks to plain steps run on purpose)
+inline int test_graph_oom() { static const int k = std::getenv("TQFN_TEST_GRAPH_OOM") ? std::atoi(std::getenv("TQFN_TEST_GRAPH_OOM")) : 0; return k; }
 inline size_t full_step_graph_cap(size_t total_bytes, size_t free_bytes) {
     if (free_bytes > 0 && free_bytes < (size_t(1536) << 20)) return 12;
     if (total_bytes > 0 && total_bytes <= (size_t(25) << 30)) return 16;

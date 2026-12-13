@@ -353,12 +353,14 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                 if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { cudaGetLastError(); free_b = total_b = 0; }
                 full_graphs.make_room(gkey, tqllm::flashnext::full_step_graph_cap(total_b, free_b));
                 cudaGraphExec_t exec = nullptr;
-                cudaError_t ie = cudaGraphInstantiate(&exec, cg, 0);
+                static int tries = 0;
+                const bool test_oom = tqllm::flashnext::test_graph_oom() > 0 && ++tries >= tqllm::flashnext::test_graph_oom();
+                cudaError_t ie = test_oom ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&exec, cg, 0);
                 if (ie == cudaErrorMemoryAllocation && !full_graphs.execs.empty()) {  // every other exec goes, then once more
                     cudaGetLastError(); exec = nullptr; full_graphs.clear();
                     full_graphs.epoch = cp.rt.bank_epoch; full_graphs.arena_base = g_arena->base;
                     full_graphs.cap_ptr = cap_out; full_graphs.cap_next_attn = cap_next_attn_mix;
-                    ie = cudaGraphInstantiate(&exec, cg, 0);
+                    ie = test_oom ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&exec, cg, 0);
                 }
                 cudaGraphDestroy(cg);
                 ck(ie);
