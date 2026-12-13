@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <chrono>
 // Flash-Next model: DecodeModel (decode, layer-major prefill, MTP drafting) and the packed expert file.
 #include "fn_layers.hpp"
@@ -105,13 +106,37 @@ struct DecodeModel {
         int * h_par = nullptr;
         int * h_dep = nullptr;
         std::unique_ptr<tqllm_cuda::QsaBatchScratch> qsa_batch;
-        std::map<std::tuple<int, int, uintptr_t, uintptr_t>, cudaGraphExec_t> execs;
+        using Key = std::tuple<int, int, uintptr_t, uintptr_t>;  // rows, (pos bucket << 4 | tags), recurrent state / history
+        std::map<Key, cudaGraphExec_t> execs;
+        std::vector<Key> lru;  // oldest first
+        bool fail = false;     // instantiating ran out of memory with nothing left to free: this model steps without it
         void clear() {
             if (!execs.empty()) cudaDeviceSynchronize();
             for (auto & [k, exec] : execs) {
                 if (exec) cudaGraphExecDestroy(exec);
             }
-            execs.clear();
+            execs.clear(); lru.clear(); fail = false;
+        }
+        // before a new exec of `key`: a decode's position only grows, so execs of a smaller position bucket are dead
+        // (a fresh 3090 with every expert resident, ~2 GB free: the 512 / 1024 / 2048 buckets x rows 1-8 x both recurrent
+        // buffers held what the first sparse-attention step at 2048 needed, and the request failed); then the oldest go
+        // while `cap` are held (decode_rules.hpp full_step_graph_cap)
+        void make_room(const Key & key, size_t cap) {
+            const int bucket = std::get<1>(key) >> 4;
+            bool synced = false;
+            auto drop = [&](const Key & k) {
+                auto it = execs.find(k); if (it == execs.end()) return;
+                if (!synced) { cudaStreamSynchronize(cudaStreamPerThread); synced = true; }
+                if (it->second) cudaGraphExecDestroy(it->second);
+                execs.erase(it);
+            };
+            for (const Key & k : std::vector<Key>(lru)) if ((std::get<1>(k) >> 4) < bucket) drop(k);
+            lru.erase(std::remove_if(lru.begin(), lru.end(), [&](const Key & k) { return !execs.count(k); }), lru.end());
+            while (cap > 0 && execs.size() >= cap && !lru.empty()) { drop(lru.front()); lru.erase(lru.begin()); }
+        }
+        void insert(const Key & key, cudaGraphExec_t exec) {
+            execs[key] = exec;
+            lru.erase(std::remove(lru.begin(), lru.end(), key), lru.end()); lru.push_back(key);
         }
         ~FullStepGraphs() {
             clear();

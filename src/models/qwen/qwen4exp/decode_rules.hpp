@@ -304,6 +304,14 @@ inline size_t regrow_keep_bytes(size_t base, size_t state_full, int state_tokens
 // cards before Blackwell (3090: chat 86.5 vs 83.9 tok/s without), but on a Blackwell PCIe card the re-capture costs more host
 // time than it saves (5090 + EPYC 7543: chat 154 without vs 128 with)
 inline bool layer_graphs(bool unified_memory, int cc_major) { return unified_memory || cc_major < 12; }
+// Static full-step graphs one decode model keeps (all position buckets below the current one are dropped first): a card
+// of <= 25 GB holds 16, 12 with under 1.5 GB free, larger cards no limit (0). The same rule as upstream 3.x
+// (decode_graph_cache_cap); a 3090 decode uses rows 1-8 x two recurrent buffers of one bucket, so 16 keeps the steady state.
+inline size_t full_step_graph_cap(size_t total_bytes, size_t free_bytes) {
+    if (free_bytes > 0 && free_bytes < (size_t(1536) << 20)) return 12;
+    if (total_bytes > 0 && total_bytes <= (size_t(25) << 30)) return 16;
+    return 0;
+}
 
 // Between requests the engine-wide prefill buffers (staging halves, dense fp16 pool, QSA / GDN scratch) and the larger
 // prefill arena are handed back so a discrete card's expert banks can use the memory. On unified memory

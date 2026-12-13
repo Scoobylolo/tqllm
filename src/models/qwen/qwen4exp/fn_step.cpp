@@ -181,7 +181,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
             full_graphs.clear(); full_graphs.epoch = cp.rt.bank_epoch; full_graphs.arena_base = g_arena->base;
             full_graphs.cap_ptr = cap_out; full_graphs.cap_next_attn = cap_next_attn_mix;
         }
-        bool ok = true;
+        bool ok = !full_graphs.fail;
         int rec0 = -1;
         std::vector<int> slot_tmp;
         for (int l = 0; l < c.layers && ok; ++l) {
@@ -349,10 +349,20 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                 mix_device(cp, "output_hc_", norm.p, n, full_graphs.out->p, nullptr);
                 cudaGraph_t cg = nullptr;
                 ck(cudaStreamEndCapture(cudaStreamPerThread, &cg));
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { cudaGetLastError(); free_b = total_b = 0; }
+                full_graphs.make_room(gkey, tqllm::flashnext::full_step_graph_cap(total_b, free_b));
                 cudaGraphExec_t exec = nullptr;
-                ck(cudaGraphInstantiate(&exec, cg, 0));
-                ck(cudaGraphDestroy(cg));
-                full_graphs.execs[gkey] = exec;
+                cudaError_t ie = cudaGraphInstantiate(&exec, cg, 0);
+                if (ie == cudaErrorMemoryAllocation && !full_graphs.execs.empty()) {  // every other exec goes, then once more
+                    cudaGetLastError(); exec = nullptr; full_graphs.clear();
+                    full_graphs.epoch = cp.rt.bank_epoch; full_graphs.arena_base = g_arena->base;
+                    full_graphs.cap_ptr = cap_out; full_graphs.cap_next_attn = cap_next_attn_mix;
+                    ie = cudaGraphInstantiate(&exec, cg, 0);
+                }
+                cudaGraphDestroy(cg);
+                ck(ie);
+                full_graphs.insert(gkey, exec);
                 if (tqllm::debug_on("graphs"))
                     std::fprintf(stderr, "tqllm: captured static full-step graph n=%d bucket=%d tree=%d (total %zu)\n",
                                  n, pos_bucket, tree_mode ? 1 : 0, full_graphs.execs.size());
@@ -376,6 +386,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                     if (att[l].qsa && att[l].qsa->size() != saved_qsa[l]) att[l].qsa->truncate(saved_qsa[l]);
                 }
                 if (g_arena) g_arena->used = 0;
+                if (std::strstr(e.what(), "out of memory")) { full_graphs.clear(); full_graphs.fail = true; }  // steps run per layer from here
                 static int fg_log = 0;
                 if (fg_log++ < 4) std::fprintf(stderr, "tqllm: full-step graph capture fell back (%s)\n", e.what());
             }

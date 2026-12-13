@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -28,11 +29,24 @@ class DecodeGraphs {
     // shape updates one in place instead of instantiating (a new conversation's warm-up paid ~13 ms of instantiations)
     std::map<std::tuple<int, int, size_t>, std::vector<Slot>> spare_;
     size_t launched_ = 0, instantiated_ = 0;
+    // owners whose graphs ran out of memory: their layers run plain until the model ends (a fresh 3090 with every expert
+    // resident has ~2 GB free; a long decode's graph instantiations took it and the request failed, see disable())
+    std::set<uint64_t> disabled_;
     static void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(std::string("decode graphs: ") + cudaGetErrorString(e)); }
+    void clear_spares() {
+        for (auto & [k, v] : spare_) for (auto & g : v) {
+            if (g.done) { cudaEventSynchronize(g.done); cudaEventDestroy(g.done); }
+            if (g.exec) cudaGraphExecDestroy(g.exec);
+        }
+        spare_.clear();
+    }
 public:
     static constexpr size_t kExecsPerShape = 8;
     // calls 1-2 of each (owner, layer, rows) run plain, later ones are captured (GraphWarmup)
-    bool capture(uint64_t owner, int layer, int n, bool plain) { return warm_.capture(owner, layer, n, plain); }
+    bool capture(uint64_t owner, int layer, int n, bool plain) { return !disabled_.count(owner) && warm_.capture(owner, layer, n, plain); }
+    // out of memory building or launching a graph: the owner's layers run plain from now on, the spare execs are freed
+    void disable(uint64_t owner) { disabled_.insert(owner); warm_.forget(owner); clear_spares(); }
+    bool disabled(uint64_t owner) const { return disabled_.count(owner) != 0; }
     void reset_warmup() { warm_.clear(); }  // lazy scratch was released (a prefill): every key runs plain twice again
     // launches the captured graph cg (taken) on `stream` from an exec of this owner and shape that is not in flight
     void launch(uint64_t owner, int kind, int n, cudaGraph_t cg, cudaStream_t stream) {
@@ -50,7 +64,15 @@ public:
             cudaGraphExecUpdateResultInfo info;
             if (cudaGraphExecUpdate(slot->exec, cg, &info) != cudaSuccess) { cudaGetLastError(); ck(cudaGraphExecDestroy(slot->exec)); slot->exec = nullptr; }
         }
-        if (!slot->exec) { ck(cudaGraphInstantiate(&slot->exec, cg, 0)); ++instantiated_; }
+        if (!slot->exec) {
+            cudaError_t ie = cudaGraphInstantiate(&slot->exec, cg, 0);
+            if (ie == cudaErrorMemoryAllocation) {  // the released owners' spares first, then once more
+                cudaGetLastError(); slot->exec = nullptr; clear_spares();
+                ie = cudaGraphInstantiate(&slot->exec, cg, 0);
+            }
+            if (ie != cudaSuccess) { cudaGetLastError(); slot->exec = nullptr; cudaGraphDestroy(cg); throw std::runtime_error(std::string("decode graphs: ") + cudaGetErrorString(ie)); }
+            ++instantiated_;
+        }
         ck(cudaGraphDestroy(cg));
         // TQLLM_DEBUG=graphs: launches and instantiations (an exec that cannot be updated in place is built again)
         static const bool log = std::getenv("TQLLM_DEBUG") && std::strstr(std::getenv("TQLLM_DEBUG"), "graphs");
@@ -62,6 +84,7 @@ public:
     // a finished model: its warm-up counts go, its execs become spares of their shape up to kExecsPerShape (the rest are
     // destroyed; a launch still queued finishes first). The spares are bounded by the shapes, not by the owners (G2).
     void release(uint64_t owner) {
+        disabled_.erase(owner);
         warm_.forget(owner);
         for (auto it = pools_.lower_bound(Key{owner, -(1 << 30), -(1 << 30), 0}); it != pools_.end() && it->first.owner == owner;) {
             auto & spares = spare_[{it->first.kind, it->first.n, it->first.nodes}];

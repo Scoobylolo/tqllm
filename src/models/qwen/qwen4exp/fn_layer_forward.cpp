@@ -46,13 +46,22 @@ void DecodeModel::layer_forward(int layer, std::unique_ptr<Device<float>> & resi
     };
     if (segs) for (const auto & sg : *segs) save(*sg.m); else save(*this);
     if (attn) undo.value(attn->len);
+    const size_t arena_used = g_arena ? g_arena->used : 0;
     try { layer_forward_step(layer, residual, n, ple_rows, attn, cache, segs, sink, false, d_pos, d_pos_max, nullptr, nullptr, d_par, d_dep); }
     catch (const std::exception & e) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) != cudaSuccess || cs == cudaStreamCaptureStatusNone) throw;
-        cudaGraph_t cg = nullptr; (void) cudaStreamEndCapture(cudaStreamPerThread, &cg);
-        if (cg) (void) cudaGraphDestroy(cg);
+        const bool capturing = cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone;
+        // a captured layer whose graph could not be built or launched (out of memory): nothing of it ran, so it runs
+        // plain from the same host state, and this model's layers stay plain (a fresh server failed the request instead)
+        const bool graph_oom = std::strncmp(e.what(), "decode graphs: ", 15) == 0;
+        if (!capturing && !graph_oom) throw;
+        if (capturing) {
+            cudaGraph_t cg = nullptr; (void) cudaStreamEndCapture(cudaStreamPerThread, &cg);
+            if (cg) (void) cudaGraphDestroy(cg);
+        }
         (void) cudaGetLastError();
+        if (g_arena) g_arena->used = arena_used;
+        if (graph_oom) g_decode_graphs.disable(graph_owner);
         static int logged = 0;
         if (logged++ < 4) std::fprintf(stderr, "tqllm: layer %d graph capture failed (%s); the step runs without a graph\n", layer, e.what());
         undo.restore();
